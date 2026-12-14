@@ -20,7 +20,7 @@ permissions:
 
 env:
   # The Light SDK commit the tool is built against (release 0.4.4).
-  LIGHT_SDK_REF: 24301e9
+  LIGHT_SDK_REF: "24301e94360594e74378b940666eec5b1422bbf0"
   NODE_MAJOR: "22"
 
 jobs:
