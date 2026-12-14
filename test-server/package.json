@@ -1,0 +1,10 @@
+{
+  "name": "actual-light-test-server",
+  "private": true,
+  "description": "A local Actual sync server and seeded encrypted budget for the sync test",
+  "type": "module",
+  "dependencies": {
+    "@actual-app/api": "26.12.0",
+    "@actual-app/sync-server": "26.12.0"
+  }
+}

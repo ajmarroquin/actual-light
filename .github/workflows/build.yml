@@ -1,0 +1,165 @@
+name: Build Actual Light
+
+# Every push and pull request runs the sync test and builds the APK.
+# Run it by hand with "release" ticked to publish the APK as a GitHub release
+# named after versionName in tool/lighttool.toml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish the APK as a release named v<versionName>"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  # The Light SDK commit the tool is built against (release 0.4.4).
+  LIGHT_SDK_REF: 24301e9
+  NODE_MAJOR: "22"
+
+jobs:
+  sync-test:
+    name: Sync test against a real Actual server
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Install Node (Actual needs 22.19 or newer)
+        run: |
+          set -euo pipefail
+          base="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x"
+          curl -fsSL "$base/SHASUMS256.txt" -o "$RUNNER_TEMP/SHASUMS256.txt"
+          file=$(grep -oE "node-v[0-9.]+-linux-x64\.tar\.xz" "$RUNNER_TEMP/SHASUMS256.txt" | head -n 1)
+          curl -fsSL "$base/$file" -o "$RUNNER_TEMP/$file"
+          (cd "$RUNNER_TEMP" && grep " $file\$" SHASUMS256.txt | sha256sum -c -)
+          mkdir -p "$RUNNER_TEMP/node"
+          tar -xJf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/node" --strip-components=1
+          echo "$RUNNER_TEMP/node/bin" >> "$GITHUB_PATH"
+
+      - name: Start a local Actual server and seed an encrypted test budget
+        working-directory: test-server
+        run: |
+          set -euo pipefail
+          node --version
+          npm ci --no-audit --no-fund
+          mkdir -p data
+          ACTUAL_PORT=5006 ACTUAL_DATA_DIR="$PWD/data" ACTUAL_HOSTNAME=127.0.0.1 \
+            nohup npx actual-server > server.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -fs http://127.0.0.1:5006/info >/dev/null && break
+            sleep 1
+          done
+          curl -fsS -X POST http://127.0.0.1:5006/account/bootstrap \
+            -H 'Content-Type: application/json' -d '{"password":"testpass"}'
+          echo
+          node seed.mjs > seed.log 2>&1 || { cat seed.log; exit 1; }
+          test -s expected.json
+
+      - name: Light SDK checkout (for its Gradle wrapper)
+        run: git clone --quiet https://github.com/lightphone/light-sdk.git "$RUNNER_TEMP/light-sdk" && git -C "$RUNNER_TEMP/light-sdk" checkout --quiet "$LIGHT_SDK_REF"
+
+      - name: Run the tests
+        env:
+          ACTUAL_TEST_SERVER: http://127.0.0.1:5006
+          ACTUAL_TEST_EXPECTED: ${{ github.workspace }}/test-server/expected.json
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/light-sdk/gradlew" -p jvm test fatJar --no-daemon
+          grep -h "<testsuite " jvm/build/test-results/test/*.xml | sed -E 's/ timestamp=.*//'
+
+      - name: Server log
+        if: failure()
+        run: tail -n 100 test-server/server.log || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: check-balances
+          path: jvm/build/libs/check-balances.jar
+
+  apk:
+    name: Build the APK
+    runs-on: ubuntu-latest
+    needs: sync-test
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Put the tool into a Light SDK checkout
+        run: |
+          set -euo pipefail
+          git clone --quiet https://github.com/lightphone/light-sdk.git "$RUNNER_TEMP/light-sdk"
+          git -C "$RUNNER_TEMP/light-sdk" checkout --quiet "$LIGHT_SDK_REF"
+          rm -rf "$RUNNER_TEMP/light-sdk/tool"
+          cp -r tool "$RUNNER_TEMP/light-sdk/tool"
+
+      - name: Install the signing key
+        env:
+          SIGNING_KEYSTORE: ${{ secrets.LIGHT_SIGNING_KEYSTORE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SIGNING_KEYSTORE" ]; then
+            echo "::warning::LIGHT_SIGNING_KEYSTORE is not set, so this APK is signed with the Light SDK's public dev key."
+            exit 0
+          fi
+          echo "$SIGNING_KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          echo "LIGHT_SIGNING_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build
+        working-directory: ${{ runner.temp }}/light-sdk
+        run: |
+          set -euo pipefail
+          ./gradlew :tool:assembleRelease -DlightSdk.toolOnly=true --no-daemon
+          apk=$(find tool/build/outputs/apk/release -name '*.apk' | head -n 1)
+          test -n "$apk"
+          cp "$apk" "$GITHUB_WORKSPACE/actual-light.apk"
+          # The SHA-256 of the signing certificate, for Developer Keys in the Tool Manager.
+          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$GITHUB_WORKSPACE/actual-light.apk" \
+            | grep -i "SHA-256" | tee "$GITHUB_WORKSPACE/signing-key.txt"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: actual-light-apk
+          path: |
+            actual-light.apk
+            signing-key.txt
+
+      - name: Publish the release
+        if: github.event_name == 'workflow_dispatch' && inputs.release
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^versionName *= *"([^"]+)".*/\1/p' tool/lighttool.toml)
+          name="v$version"
+          if gh release view "$name" >/dev/null 2>&1; then
+            echo "::error::Release $name already exists. Raise versionCode and versionName in tool/lighttool.toml first."
+            exit 1
+          fi
+          {
+            echo "**Beta.** An unofficial tool, provided as is, without warranty."
+            echo
+            echo "Install: in the Light Phone's Tool Manager, add this signing key under Developer Keys if it isn't there yet, then upload \`actual-light.apk\`."
+            echo
+            echo '```'
+            cat signing-key.txt
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$name" actual-light.apk \
+            --target "$GITHUB_SHA" \
+            --title "Actual Light $version (beta)" \
+            --notes-file "$RUNNER_TEMP/notes.md"

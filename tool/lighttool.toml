@@ -1,0 +1,9 @@
+[tool]
+id = "com.ajmarroquin.actuallight"
+label = "Actual Light"
+versionCode = 1
+versionName = "0.1.0"
+permissions = ["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE"]
+# Lets the tool reach an Actual server on plain http, like a home server reached through Tailscale.
+capabilities = ["cleartext-http"]
+serverPackage = "com.lightos"

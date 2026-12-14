@@ -1,0 +1,11 @@
+build/
+.gradle/
+*.apk
+*.jks
+*.keystore
+local.properties
+test-server/node_modules/
+test-server/data/
+test-server/apidata-*/
+test-server/expected.json
+test-server/*.log
