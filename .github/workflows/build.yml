@@ -130,8 +130,10 @@ jobs:
           test -n "$apk"
           cp "$apk" "$GITHUB_WORKSPACE/actual-light.apk"
           # The SHA-256 of the signing certificate, for Developer Keys in the Tool Manager.
-          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$GITHUB_WORKSPACE/actual-light.apk" \
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner
+          "$apksigner" verify --print-certs "$GITHUB_WORKSPACE/actual-light.apk" \
             | grep -i "SHA-256" | tee "$GITHUB_WORKSPACE/signing-key.txt"
+          test -s "$GITHUB_WORKSPACE/signing-key.txt"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
