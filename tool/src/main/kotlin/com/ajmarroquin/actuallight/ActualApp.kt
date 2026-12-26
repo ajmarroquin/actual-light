@@ -12,17 +12,26 @@ import com.ajmarroquin.actuallight.core.BudgetResetException
 import com.ajmarroquin.actuallight.core.BudgetStore
 import com.ajmarroquin.actuallight.core.Category
 import com.ajmarroquin.actuallight.core.Months
+import com.ajmarroquin.actuallight.core.NightlySync
 import com.ajmarroquin.actuallight.core.RemoteBudget
 import com.ajmarroquin.actuallight.core.ServerException
+import com.thelightphone.sdk.LightJobState
+import com.thelightphone.sdk.LightWork
 import com.thelightphone.sdk.SealedLightContext
 import java.io.File
 import java.time.LocalDate
+import java.time.ZonedDateTime
+import kotlin.time.toKotlinDuration
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -36,6 +45,8 @@ data class SyncStatus(
     /** Bumped whenever the local budget changes, so screens reload. */
     val version: Long = 0,
 )
+
+enum class SyncResult { DONE, NOT_SET_UP, SIGN_IN, FAILED }
 
 data class FavoriteLine(val category: Category, val balance: Long)
 
@@ -65,16 +76,26 @@ object ActualApp {
 
     const val MAX_FAVORITES = 10
 
+    /**
+     * The nightly sync. It keeps the key of the job that used to run every 15 minutes, so phones
+     * with that schedule move to the new one by themselves, even before the app is opened.
+     */
+    const val NIGHTLY_JOB = "sync"
+    const val UPLOAD_JOB = "upload"
+
+    private const val JUST_SYNCED_MS = 60_000L
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Mutex()
     private var store: BudgetStore? = null
     private var storeFileId: String? = null
+    @Volatile private var away = false
 
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status
 
     private fun bump() {
-        _status.value = _status.value.copy(version = _status.value.version + 1)
+        _status.update { it.copy(version = it.version + 1) }
     }
 
     private suspend fun prefs(ctx: SealedLightContext): Preferences = ctx.dataStore.data.first()
@@ -207,6 +228,7 @@ object ActualApp {
                 }
                 _status.value = SyncStatus(lastSyncMillis = System.currentTimeMillis(), version = _status.value.version + 1)
             }
+            ensureNightlyJob(ctx)
         }
 
     /** Forgets the server, token, key and local budget copies on this phone. */
@@ -220,59 +242,128 @@ object ActualApp {
                 ctx.dataStore.edit { it.clear() }
                 _status.value = SyncStatus(version = _status.value.version + 1)
             }
+            LightWork.cancel(ctx, NIGHTLY_JOB)
+            LightWork.cancel(ctx, UPLOAD_JOB)
         }
 
     // ------------------------------------------------------------------ sync
 
-    fun syncInBackground(ctx: SealedLightContext) {
-        scope.launch { sync(ctx) }
+    /**
+     * Syncs because the app was opened. It keeps going in the background if the caller stops
+     * waiting for it.
+     */
+    fun syncOnOpen(ctx: SealedLightContext): Deferred<SyncResult> =
+        scope.async {
+            ensureNightlyJob(ctx)
+            sync(ctx)
+        }
+
+    /** The app went out of sight, so coming back to it counts as opening it. */
+    fun left() {
+        away = true
     }
 
-    /** Syncs once. Safe to call often: it does nothing when a sync is already running. */
-    suspend fun sync(ctx: SealedLightContext): Boolean =
+    /**
+     * True once after coming back to the app, unless it synced moments ago: the phone's keyboard
+     * is its own app, so typing a payee also looks like leaving and coming back.
+     */
+    fun cameBack(): Boolean {
+        val back = away
+        away = false
+        return back && System.currentTimeMillis() - _status.value.lastSyncMillis !in 0 until JUST_SYNCED_MS
+    }
+
+    /**
+     * Syncs once, after any sync already running. With [onlyToSend] it does nothing when the
+     * server already has every change. [inBackground] gives up sooner on a server that doesn't
+     * answer, as nobody is waiting and the radio is on.
+     */
+    suspend fun sync(
+        ctx: SealedLightContext,
+        onlyToSend: Boolean = false,
+        inBackground: Boolean = false,
+    ): SyncResult =
         withContext(Dispatchers.IO) {
-            if (lock.isLocked) return@withContext false
-            lock.withLock {
-                val s = openStore(ctx) ?: return@withLock false
-                val server = serverFromPrefs(ctx) ?: return@withLock false
-                val key = keyFromPrefs(ctx)
-                _status.value = _status.value.copy(syncing = true)
-                try {
-                    try {
-                        s.sync(server, key)
-                    } catch (e: BudgetResetException) {
-                        // Someone reset sync or changed the key in Actual: start from a fresh copy.
-                        // Changes not yet sent are re-applied to the new copy first.
-                        val pending = s.messagesSince(s.meta.lastSyncedTimestamp ?: "")
-                            .filter { it.timestamp.node == s.clock.node }
-                        s.close()
-                        store = null
-                        val fresh = BudgetStore.download(server, s.meta.cloudFileId, key, s.dir) { AndroidDb(it) }
-                        store = fresh
-                        if (pending.isNotEmpty()) {
-                            fresh.change(pending.map { it.msg })
-                            fresh.sync(server, key)
-                        }
-                    }
-                    val now = System.currentTimeMillis()
-                    ctx.dataStore.edit { it[K_LAST_SYNC] = now }
-                    _status.value = _status.value.copy(syncing = false, lastSyncMillis = now, error = null, needsSignIn = false, version = _status.value.version + 1)
-                    true
-                } catch (e: Exception) {
-                    val signIn = e is ServerException && (e.status == 401 || e.status == 403)
-                    _status.value = _status.value.copy(
-                        syncing = false,
-                        error = if (signIn) "Sign in again in Settings" else friendlyMessage(e),
-                        needsSignIn = signIn,
-                    )
-                    false
+            val result = lock.withLock { syncLocked(ctx, onlyToSend, inBackground) }
+            if (result == SyncResult.FAILED) ensureUploadJob(ctx)
+            result
+        }
+
+    private suspend fun syncLocked(ctx: SealedLightContext, onlyToSend: Boolean, inBackground: Boolean): SyncResult {
+        try {
+            val s = openStore(ctx) ?: return SyncResult.NOT_SET_UP
+            if (onlyToSend && s.pendingChanges() == 0) return SyncResult.DONE
+            val server = serverFromPrefs(ctx) ?: return SyncResult.NOT_SET_UP
+            if (inBackground) {
+                server.connectTimeoutMs = 8_000
+                server.readTimeoutMs = 20_000
+            }
+            val key = keyFromPrefs(ctx)
+            _status.update { it.copy(syncing = true) }
+            try {
+                s.sync(server, key)
+            } catch (e: BudgetResetException) {
+                // Someone reset sync or changed the key in Actual: start from a fresh copy.
+                // Changes not yet sent are re-applied to the new copy first.
+                val pending = s.messagesSince(s.meta.lastSyncedTimestamp ?: "")
+                    .filter { it.timestamp.node == s.clock.node }
+                s.close()
+                store = null
+                val fresh = BudgetStore.download(server, s.meta.cloudFileId, key, s.dir) { AndroidDb(it) }
+                store = fresh
+                if (pending.isNotEmpty()) {
+                    fresh.change(pending.map { it.msg })
+                    fresh.sync(server, key)
                 }
             }
+            val now = System.currentTimeMillis()
+            ctx.dataStore.edit { it[K_LAST_SYNC] = now }
+            _status.update { it.copy(syncing = false, lastSyncMillis = now, error = null, needsSignIn = false, version = it.version + 1) }
+            return SyncResult.DONE
+        } catch (e: CancellationException) {
+            _status.update { it.copy(syncing = false) }
+            throw e
+        } catch (e: Exception) {
+            val signIn = e is ServerException && (e.status == 401 || e.status == 403)
+            _status.update {
+                it.copy(
+                    syncing = false,
+                    error = if (signIn) "Sign in again in Settings" else friendlyMessage(e) ?: "Couldn't sync",
+                    needsSignIn = signIn,
+                )
+            }
+            return if (signIn) SyncResult.SIGN_IN else SyncResult.FAILED
         }
+    }
+
+    // ------------------------------------------------------------------ background jobs
+
+    private fun isQueued(state: LightJobState) = state is LightJobState.Enqueued || state is LightJobState.Running
+
+    /** Schedules the nightly sync if it isn't already. Its first run only sets the time. */
+    private suspend fun ensureNightlyJob(ctx: SealedLightContext) {
+        if (isSetUp(ctx) && !isQueued(LightWork.getState(ctx, NIGHTLY_JOB))) scheduleNightly(ctx)
+    }
+
+    private fun scheduleNightly(ctx: SealedLightContext, retry: Boolean = false) {
+        LightWork.enqueuePeriodic(ctx, NIGHTLY_JOB, NightlySync.untilNext(ZonedDateTime.now(), retry).toKotlinDuration())
+    }
+
+    /** One run of the nightly job: syncs if it's due, then sets when to run next. */
+    suspend fun runNightly(ctx: SealedLightContext) {
+        val due = isSetUp(ctx) && NightlySync.isDue(ZonedDateTime.now(), prefs(ctx)[K_LAST_SYNC] ?: 0)
+        val result = if (due) sync(ctx, inBackground = true) else SyncResult.DONE
+        scheduleNightly(ctx, retry = result == SyncResult.FAILED)
+    }
+
+    /** Queues sending changes the server doesn't have yet, if there are any and it isn't queued. */
+    private suspend fun ensureUploadJob(ctx: SealedLightContext) {
+        if (pendingCount(ctx) > 0 && !isQueued(LightWork.getState(ctx, UPLOAD_JOB))) LightWork.enqueue(ctx, UPLOAD_JOB)
+    }
 
     suspend fun loadLastSync(ctx: SealedLightContext) {
         val t = prefs(ctx)[K_LAST_SYNC] ?: 0
-        if (_status.value.lastSyncMillis == 0L) _status.value = _status.value.copy(lastSyncMillis = t)
+        _status.update { if (it.lastSyncMillis == 0L) it.copy(lastSyncMillis = t) else it }
     }
 
     /** How many changes made on this phone the server hasn't confirmed yet. */
@@ -344,8 +435,8 @@ object ActualApp {
     // ------------------------------------------------------------------ adding
 
     /**
-     * Saves the transaction to the phone's copy right away (so it counts even offline), then syncs
-     * in the background. Returns the category's new balance.
+     * Saves the transaction to the phone's copy right away (so it counts even offline), then sends
+     * it. The upload job does the same if that fails or the app is closed first. Returns the category's new balance.
      */
     suspend fun save(ctx: SealedLightContext, d: Draft): Long =
         withContext(Dispatchers.IO) {
@@ -364,7 +455,8 @@ object ActualApp {
             )
             countAccountUse(ctx, account)
             bump()
-            syncInBackground(ctx)
+            LightWork.enqueue(ctx, UPLOAD_JOB)
+            scope.launch { sync(ctx, onlyToSend = true) }
             d.categoryId?.let { q.envelopeBalances(Months.of(LocalDate.now()))[it] } ?: 0
         }
 

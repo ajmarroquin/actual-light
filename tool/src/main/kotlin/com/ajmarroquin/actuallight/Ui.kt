@@ -58,6 +58,13 @@ abstract class ActualScreen<R>(sealedActivity: SealedLightActivity) : SimpleLigh
 
     protected val ctx get() = lightContext
 
+    /** Coming back to the app on any screen syncs it. Home does this its own way. */
+    override fun willShow() {
+        if (ActualApp.cameBack()) ActualApp.syncOnOpen(ctx)
+    }
+
+    override fun onAppPause() = ActualApp.left()
+
     /** Runs [block], showing [busyText] meanwhile and any failure in the error modal. */
     protected fun work(busyText: String? = null, block: suspend () -> Unit) {
         scope.launch {
@@ -82,6 +89,7 @@ abstract class ActualScreen<R>(sealedActivity: SealedLightActivity) : SimpleLigh
         right: LightBarButton? = null,
         bottom: List<LightBarButton?> = emptyList(),
         scroll: Boolean = true,
+        message: String? = null,
         content: @Composable ColumnScope.() -> Unit,
     ) {
         val themeColors by LightThemeController.colors.collectAsState()
@@ -98,7 +106,7 @@ abstract class ActualScreen<R>(sealedActivity: SealedLightActivity) : SimpleLigh
                         rightButton = right,
                         modifier = Modifier.padding(bottom = 1f.gridUnitsAsDp()),
                     )
-                    val b = busy
+                    val b = busy ?: message
                     if (b != null) {
                         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                             Message(b)
