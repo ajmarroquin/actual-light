@@ -24,6 +24,7 @@ class SetupScreen(sealedActivity: SealedLightActivity) : ActualScreen<Boolean>(s
     private var loaded = false
 
     override fun willShow() {
+        super.willShow()
         if (loaded) return
         loaded = true
         work { ActualApp.serverUrl(ctx)?.let { url = it } }
@@ -93,6 +94,7 @@ class BudgetPickerScreen(
     private var tried = false
 
     override fun willShow() {
+        super.willShow()
         if (autoPick && !tried && budgets.size == 1) {
             tried = true
             choose(budgets[0])
@@ -139,6 +141,7 @@ class FavoritesScreen(sealedActivity: SealedLightActivity) : ActualScreen<Unit>(
     private var picked by mutableStateOf<List<String>>(emptyList())
 
     override fun willShow() {
+        super.willShow()
         work {
             val q = ActualApp.queries(ctx) ?: return@work
             picked = ActualApp.favoriteIds(ctx)
@@ -178,6 +181,7 @@ class SettingsScreen(sealedActivity: SealedLightActivity) : ActualScreen<Unit>(s
     private var pending by mutableStateOf(0)
 
     override fun willShow() {
+        super.willShow()
         reload()
     }
 
@@ -197,7 +201,7 @@ class SettingsScreen(sealedActivity: SealedLightActivity) : ActualScreen<Unit>(s
 
     private fun syncNow() {
         work("Syncing…") {
-            if (!ActualApp.sync(ctx)) {
+            if (ActualApp.sync(ctx) != SyncResult.DONE) {
                 ActualApp.status.value.error?.let { errorMessage = it }
             }
             pending = ActualApp.pendingCount(ctx)

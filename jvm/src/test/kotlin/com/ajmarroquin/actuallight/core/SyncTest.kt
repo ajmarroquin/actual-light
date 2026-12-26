@@ -1,11 +1,15 @@
 package com.ajmarroquin.actuallight.core
 
 import com.ajmarroquin.actuallight.jvm.JdbcDb
+import com.sun.net.httpserver.HttpServer
 import java.io.File
+import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.time.LocalDate
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlinx.serialization.json.JsonObject
 
 /**
@@ -115,6 +119,51 @@ class SyncTest {
             assertEquals(before, qa.envelopeBalances(202612, today)[groceries])
         }
         println("txn $txn payee $payee")
+        a.close(); b.close()
+        dirA.deleteRecursively(); dirB.deleteRecursively()
+    }
+
+    /** A change made while a sync waits for the server must go out in that sync, not get lost. */
+    @Test
+    fun changeDuringSyncIsSent() {
+        if (!enabled) return
+        val ids = Json.parseObject(File(expectedFile).readText())["ids"] as JsonObject
+        val groceries = Json.str(ids["groceries"])!!
+        val checking = Json.str(ids["checking"])!!
+        val dirA = Files.createTempDirectory("al-a").toFile()
+        val dirB = Files.createTempDirectory("al-b").toFile()
+        val (a, conn) = download(dirA)
+        val (server, key) = conn
+        val qa = BudgetQueries(a)
+
+        // Passes requests on to the real server, adding a transaction before the first answer.
+        var txn: String? = null
+        var savedWhileWaiting = false
+        val slow = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        slow.createContext("/sync/sync") { x ->
+            val answer = server.sync(x.requestBody.readBytes())
+            if (txn == null) {
+                val save = thread { txn = qa.addTransaction(checking, groceries, -777, 20261215, null) }
+                save.join(5_000)
+                savedWhileWaiting = !save.isAlive
+            }
+            x.sendResponseHeaders(200, answer.size.toLong())
+            x.responseBody.use { it.write(answer) }
+        }
+        slow.start()
+        try {
+            a.sync(ActualServer("http://127.0.0.1:${slow.address.port}", server.token), key)
+        } finally {
+            slow.stop(0)
+        }
+        assertTrue(savedWhileWaiting, "saving waited for the server")
+        assertEquals(0, a.pendingChanges())
+
+        val (b, _) = download(dirB)
+        val qb = BudgetQueries(b)
+        assertEquals(1, qb.transactions(groceries, 202612).count { it.id == txn })
+        qb.deleteTransaction(txn!!)
+        b.sync(server, key)
         a.close(); b.close()
         dirA.deleteRecursively(); dirB.deleteRecursively()
     }

@@ -194,18 +194,17 @@ private constructor(
     /**
      * Sends local changes and receives everyone else's until this copy's merkle trie matches the
      * server's (Actual's _fullSync). Safe to retry: the server ignores messages it already has.
+     * Run one at a time. Local changes can still be made while it waits for the server; they go
+     * out in another round before it finishes.
      */
-    fun sync(server: ActualServer, key: BudgetKey?) {
-        synchronized(lock) { fullSync(server, key, null, 0, null) }
-    }
+    fun sync(server: ActualServer, key: BudgetKey?) = fullSync(server, key, null, 0, null)
 
     private fun fullSync(server: ActualServer, key: BudgetKey?, sinceArg: String?, count: Int, prevDiff: Long?) {
         val since =
             sinceArg
                 ?: meta.lastSyncedTimestamp
                 ?: Timestamp.since(System.currentTimeMillis() - 5 * 60 * 1000)
-        val currentTime = clock.timestamp.toString()
-        val local = messagesSince(since)
+        val (currentTime, local) = synchronized(lock) { clock.timestamp.toString() to messagesSince(since) }
 
         val serverMessages = LinkedHashMap<String, Envelope>()
         var serverMerkle = ""
@@ -239,13 +238,17 @@ private constructor(
         applyMessages(received, received = true)
 
         val remote = Merkle.fromJson(Json.parse(serverMerkle))
-        val diff = Merkle.diff(remote, clock.merkle)
+        val diff =
+            synchronized(lock) {
+                // Together, so a change made meanwhile can't be marked as sent.
+                Merkle.diff(remote, clock.merkle).also {
+                    val now = clock.timestamp.toString()
+                    if (it == null && now != meta.lastSyncedTimestamp) saveMeta(meta.copy(lastSyncedTimestamp = now))
+                }
+            }
         if (diff != null) {
             if ((count >= 10 && diff == prevDiff) || count >= 100) throw OutOfSyncException()
             fullSync(server, key, Timestamp.since(diff), count + 1, diff)
-        } else {
-            val now = clock.timestamp.toString()
-            if (now != meta.lastSyncedTimestamp) saveMeta(meta.copy(lastSyncedTimestamp = now))
         }
     }
 

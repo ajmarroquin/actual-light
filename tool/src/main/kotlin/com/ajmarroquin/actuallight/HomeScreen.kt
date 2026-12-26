@@ -16,7 +16,6 @@ import com.thelightphone.sdk.InitialScreen
 import com.thelightphone.sdk.LightJob
 import com.thelightphone.sdk.LightJobHandler
 import com.thelightphone.sdk.LightJobResult
-import com.thelightphone.sdk.LightWork
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
@@ -24,21 +23,30 @@ import com.thelightphone.sdk.ui.LightText
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import java.time.LocalDate
-import kotlin.time.Duration.Companion.minutes
+import kotlinx.coroutines.withTimeoutOrNull
 
-/** Syncs in the background every 15 minutes or so, so the balances are fresh when opened. */
-@LightJob("sync")
-val syncJob: LightJobHandler = { ctx, _ ->
-    if (!ActualApp.isSetUp(ctx)) {
-        LightJobResult.Success(outputFilePath = null, message = null)
-    } else if (ActualApp.sync(ctx) || ActualApp.status.value.syncing) {
-        LightJobResult.Success(outputFilePath = null, message = null)
-    } else if (ActualApp.status.value.needsSignIn) {
-        LightJobResult.Error("Sign in again")
-    } else {
-        LightJobResult.Retry
+/** Syncs once a night, around 4am, so the balances are fresh in the morning. */
+@LightJob(ActualApp.NIGHTLY_JOB)
+val nightlyJob: LightJobHandler = { ctx, _ ->
+    ActualApp.runNightly(ctx)
+    LightJobResult.Success(outputFilePath = null, message = null)
+}
+
+/** Sends saved changes that haven't reached the server, waiting longer after each failed try. */
+@LightJob(ActualApp.UPLOAD_JOB)
+val uploadJob: LightJobHandler = { ctx, _ ->
+    when (ActualApp.sync(ctx, onlyToSend = true, inBackground = true)) {
+        SyncResult.DONE, SyncResult.NOT_SET_UP -> LightJobResult.Success(outputFilePath = null, message = null)
+        SyncResult.SIGN_IN -> LightJobResult.Error("Sign in again")
+        SyncResult.FAILED -> LightJobResult.Retry
     }
 }
+
+/** The longest "Syncing…" stays up before the saved balances show instead. */
+private const val SYNC_SCREEN_MS = 1_500L
+
+/** The SDK keeps its splash up this long on a fresh start, and the sync runs behind it. */
+private const val SPLASH_MS = 1_000L
 
 @InitialScreen
 class HomeScreen(sealedActivity: SealedLightActivity) : ActualScreen<Unit>(sealedActivity) {
@@ -46,27 +54,50 @@ class HomeScreen(sealedActivity: SealedLightActivity) : ActualScreen<Unit>(seale
     private var lines by mutableStateOf<List<FavoriteLine>>(emptyList())
     private var budgetName by mutableStateOf("")
     private var pending by mutableStateOf(0)
+    private var opening by mutableStateOf(false)
     private var started = false
 
     override fun willShow() {
-        reload()
+        val fresh = !started
+        started = true
+        val cameBack = ActualApp.cameBack()
+        if (fresh) open(SPLASH_MS + SYNC_SCREEN_MS) else if (cameBack) open(SYNC_SCREEN_MS) else reload()
+    }
+
+    private suspend fun load() {
+        budgetName = ActualApp.budgetName(ctx) ?: "Budget"
+        lines = ActualApp.favoriteLines(ctx)
+        pending = ActualApp.pendingCount(ctx)
     }
 
     private fun reload() =
         work {
             val ok = ActualApp.isSetUp(ctx)
-            if (ok) {
-                budgetName = ActualApp.budgetName(ctx) ?: "Budget"
-                lines = ActualApp.favoriteLines(ctx)
-                pending = ActualApp.pendingCount(ctx)
-                if (!started) {
-                    started = true
-                    ActualApp.loadLastSync(ctx)
-                    ActualApp.syncInBackground(ctx)
-                    LightWork.enqueuePeriodic(ctx, "sync", 15.minutes)
-                }
-            }
+            if (ok) load()
             setUp = ok
+        }
+
+    /** Syncs behind a short "Syncing…", then shows what the phone has, however far that got. */
+    private fun open(maxWaitMs: Long) =
+        work {
+            if (!ActualApp.isSetUp(ctx)) {
+                setUp = false
+                return@work
+            }
+            try {
+                opening = true
+                withTimeoutOrNull(maxWaitMs) {
+                    ActualApp.loadLastSync(ctx)
+                    val sync = ActualApp.syncOnOpen(ctx)
+                    budgetName = ActualApp.budgetName(ctx) ?: "Budget"
+                    setUp = true
+                    sync.await()
+                }
+                load()
+                setUp = true
+            } finally {
+                opening = false
+            }
         }
 
     private fun openSetup() {
@@ -101,16 +132,22 @@ class HomeScreen(sealedActivity: SealedLightActivity) : ActualScreen<Unit>(seale
                     )
                 }
             true -> {
+                // Always says how old the balances are. Settings has the full error.
                 val sub =
-                    when {
-                        status.syncing -> "syncing…"
-                        status.error != null -> status.error!!
-                        pending > 0 -> "$pending change${if (pending == 1) "" else "s"} waiting · " + Fmt.ago(status.lastSyncMillis)
-                        else -> Fmt.ago(status.lastSyncMillis)
-                    }
+                    listOfNotNull(
+                        if (pending > 0 && !status.syncing) "$pending waiting" else null,
+                        Fmt.ago(status.lastSyncMillis),
+                        when {
+                            status.syncing -> "syncing…"
+                            status.needsSignIn -> "sign in again"
+                            status.error != null -> "couldn't sync"
+                            else -> null
+                        },
+                    ).joinToString(" · ")
                 Page(
                     budgetName,
-                    subtitle = sub,
+                    subtitle = if (opening) null else sub,
+                    message = if (opening) "Syncing…" else null,
                     back = false,
                     right =
                         LightBarButton.LightIcon(
@@ -153,6 +190,7 @@ class CategoryScreen(
     private var txns by mutableStateOf<List<TransactionRow>>(emptyList())
 
     override fun willShow() {
+        super.willShow()
         reload()
     }
 

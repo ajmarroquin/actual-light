@@ -107,6 +107,7 @@ class CategoryPickerScreen(sealedActivity: SealedLightActivity) : ActualScreen<S
     private var groups by mutableStateOf<List<Pair<String, List<Category>>>>(emptyList())
 
     override fun willShow() {
+        super.willShow()
         work {
             val q = ActualApp.queries(ctx) ?: return@work
             val favIds = ActualApp.favoriteIds(ctx)
@@ -143,6 +144,7 @@ class PayeeScreen(sealedActivity: SealedLightActivity, private val draft: Draft)
     private var loaded = false
 
     override fun willShow() {
+        super.willShow()
         if (loaded) return
         work {
             val q = ActualApp.queries(ctx) ?: return@work
@@ -200,6 +202,7 @@ class ReviewScreen(sealedActivity: SealedLightActivity, start: Draft) : ActualSc
     private var loaded = false
 
     override fun willShow() {
+        super.willShow()
         if (loaded) return
         work {
             val q = ActualApp.queries(ctx) ?: return@work
@@ -290,6 +293,7 @@ class AccountPickerScreen(sealedActivity: SealedLightActivity) : ActualScreen<St
     private var accounts by mutableStateOf<List<Account>>(emptyList())
 
     override fun willShow() {
+        super.willShow()
         work {
             val q = ActualApp.queries(ctx) ?: return@work
             accounts = withContext(Dispatchers.IO) { q.accounts() }.filter { !it.closed }.sortedBy { it.offbudget }

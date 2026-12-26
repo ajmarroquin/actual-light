@@ -15,8 +15,10 @@ else). There's no extra server in between.
   one, or none), then a review screen with the account you use most from this phone and today's
   date. Save, and it shows the category's new balance.
 - **Offline:** the phone keeps its own copy of the budget. A transaction counts right away and is
-  sent the next time the phone reaches your server (on opening, and in the background about every
-  15 minutes). Sending again never makes a duplicate.
+  sent to your server straight away. If that fails, the phone tries again after 30 seconds and
+  waits longer each time, and whenever you open the app. Sending again never makes a duplicate.
+- **Light on the battery:** it syncs when you open it and once a night, around 4am. If your server
+  is slow to answer, you see the saved balances and how old they are, and they update when it does.
 - **End-to-end encryption:** supported. You type the encryption password once on the phone; only
   the key made from it is kept, locked by the phone's Android Keystore. The sign-in token is kept
   the same way. Passwords themselves are never stored.
